@@ -115,7 +115,7 @@ func TestApplyVercelCDNPolicyPreservesBrowserNoStore(t *testing.T) {
 		StatusCode: http.StatusOK,
 		Header: http.Header{
 			"Cache-Control":                  []string{"no-store"},
-			"Cloudflare-CDN-Cache-Control":  []string{"public, max-age=10, stale-while-revalidate=300, stale-if-error=86400"},
+			http.CanonicalHeaderKey("Cloudflare-CDN-Cache-Control"):  []string{"public, max-age=10, stale-while-revalidate=300, stale-if-error=86400"},
 		},
 	}
 
@@ -147,7 +147,7 @@ func TestApplyVercelCDNPolicyRejectsPrivateAndSetCookie(t *testing.T) {
 			req := httptest.NewRequest(http.MethodGet, "https://demo.sendbot.chat/", nil)
 			resp := &http.Response{
 				StatusCode: http.StatusOK,
-				Header:     http.Header{"Cloudflare-CDN-Cache-Control": []string{tc.policy}},
+				Header:     http.Header{http.CanonicalHeaderKey("Cloudflare-CDN-Cache-Control"): []string{tc.policy}},
 			}
 			if tc.cookie {
 				resp.Header.Add("Set-Cookie", "session=secret")
@@ -165,8 +165,8 @@ func TestApplyVercelCDNPolicyKeepsExplicitVercelPolicy(t *testing.T) {
 	resp := &http.Response{
 		StatusCode: http.StatusOK,
 		Header: http.Header{
-			"Vercel-CDN-Cache-Control":     []string{"public, max-age=120"},
-			"Cloudflare-CDN-Cache-Control": []string{"public, max-age=10"},
+			http.CanonicalHeaderKey("Vercel-CDN-Cache-Control"):     []string{"public, max-age=120"},
+			http.CanonicalHeaderKey("Cloudflare-CDN-Cache-Control"): []string{"public, max-age=10"},
 		},
 	}
 	applyVercelCDNPolicy(resp, req)
