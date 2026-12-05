@@ -7,7 +7,7 @@ COPY main_test.go ./
 RUN go test ./... -count=1
 RUN CGO_ENABLED=0 GOOS=linux go build -trimpath -ldflags="-s -w" -o /out/veloflux-edge .
 
-FROM alpine:3.22@sha256:49340b346798875b5592e5d420241f2f9cfba5f47e62ebb1446a1b34734e898f
+FROM alpine:3.25@sha256:69447917796609cfd4bc55d0e4989e311549510ca3c5ee4eb768e25dce5f78bc
 RUN apk add --no-cache ca-certificates \
     && addgroup -g 10001 veloflux \
     && adduser -D -u 10001 -G veloflux veloflux
