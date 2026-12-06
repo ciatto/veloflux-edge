@@ -227,16 +227,35 @@ func (e *edge) reattach(ctx context.Context) error {
 	if resp.StatusCode != http.StatusOK {
 		return fmt.Errorf("reattach failed: HTTP %d", resp.StatusCode)
 	}
-	var out identityResponse
-	if err := json.NewDecoder(io.LimitReader(resp.Body, 64<<10)).Decode(&out); err != nil {
+	if err := e.storeIdentity(resp, "reattached"); err != nil {
 		return err
 	}
-	if strings.TrimSpace(out.NodeID) == "" {
-		return fmt.Errorf("reattach returned empty node_id")
-	}
-	e.nodeID.Store(strings.TrimSpace(out.NodeID))
-	log.Printf("reattached logical node %s", out.NodeID)
 	return nil
+}
+
+// storeIdentity decodes a control-plane identity response, stores the node
+// id and logs the outcome described by verb.
+func (e *edge) storeIdentity(resp *http.Response, verb string) error {
+	nodeID, err := decodeIdentity(resp)
+	if err != nil {
+		return err
+	}
+	e.nodeID.Store(nodeID)
+	log.Printf("%s logical node %s", verb, nodeID)
+	return nil
+}
+
+// decodeIdentity reads a control-plane identity response and returns the
+// node id, rejecting empty ids.
+func decodeIdentity(resp *http.Response) (string, error) {
+	var out identityResponse
+	if err := json.NewDecoder(io.LimitReader(resp.Body, 64<<10)).Decode(&out); err != nil {
+		return "", err
+	}
+	if id := strings.TrimSpace(out.NodeID); id != "" {
+		return id, nil
+	}
+	return "", fmt.Errorf("identity response returned empty node_id")
 }
 
 func (e *edge) register(ctx context.Context) error {
@@ -260,15 +279,9 @@ func (e *edge) register(ctx context.Context) error {
 	if resp.StatusCode != http.StatusCreated && resp.StatusCode != http.StatusOK {
 		return fmt.Errorf("registration failed: HTTP %d", resp.StatusCode)
 	}
-	var out identityResponse
-	if err := json.NewDecoder(io.LimitReader(resp.Body, 64<<10)).Decode(&out); err != nil {
+	if err := e.storeIdentity(resp, "registered"); err != nil {
 		return err
 	}
-	if strings.TrimSpace(out.NodeID) == "" {
-		return fmt.Errorf("registration returned empty node_id")
-	}
-	e.nodeID.Store(strings.TrimSpace(out.NodeID))
-	log.Printf("registered logical node %s", out.NodeID)
 	return nil
 }
 
@@ -387,50 +400,75 @@ func (e *edge) ready(w http.ResponseWriter, r *http.Request) {
 }
 
 func (e *edge) proxy(w http.ResponseWriter, r *http.Request) {
-	snap := e.currentSnapshot()
-	if e.currentNodeID() == "" || len(snap.ByHost) == 0 {
-		if err := e.bootstrap(r.Context()); err != nil {
-			log.Printf("request-time bootstrap failed: %v", err)
-			http.Error(w, "edge not ready", http.StatusServiceUnavailable)
-			return
-		}
-		snap = e.currentSnapshot()
+	snap, ok := e.ensureProxyReady(w, r)
+	if !ok {
+		return
 	}
-
 	host := normalizeHost(r.Host)
 	cfg, ok := lookupHostConfig(snap.ByHost, host)
 	if !ok {
 		http.Error(w, "unknown host", http.StatusMisdirectedRequest)
 		return
 	}
-
 	targets, strategy := selectTargets(cfg, host, r.URL.Path)
 	if len(targets) == 0 {
 		http.Error(w, "no upstream configured", http.StatusBadGateway)
 		return
 	}
+	if succeeded, err := e.tryUpstreams(w, r, targets, strategy, cfg); succeeded {
+		return
+	} else {
+		log.Printf("all upstreams failed host=%s err=%v", host, err)
+	}
+	http.Error(w, "upstream unavailable", http.StatusBadGateway)
+}
 
+// ensureProxyReady bootstraps the edge when it has no node id or no host
+// config yet. It reports false after writing the 503 itself.
+func (e *edge) ensureProxyReady(w http.ResponseWriter, r *http.Request) (*Snapshot, bool) {
+	snap := e.currentSnapshot()
+	if e.currentNodeID() != "" && len(snap.ByHost) > 0 {
+		return snap, true
+	}
+	if err := e.bootstrap(r.Context()); err != nil {
+		log.Printf("request-time bootstrap failed: %v", err)
+		http.Error(w, "edge not ready", http.StatusServiceUnavailable)
+		return nil, false
+	}
+	return e.currentSnapshot(), true
+}
+
+// tryUpstreams walks the targets in round-robin (or failover) order and
+// serves the first one that succeeds. It reports whether one succeeded and
+// the last error seen.
+func (e *edge) tryUpstreams(w http.ResponseWriter, r *http.Request, targets []string, strategy string, cfg DynamicConfig) (bool, error) {
 	start := int(e.rrCounter.Add(1)-1) % len(targets)
 	if strings.EqualFold(strategy, "failover") || len(targets) == 1 {
 		start = 0
 	}
-
-	var lastErr error
+	var lastErr error = fmt.Errorf("invalid upstream")
 	for attempt := 0; attempt < len(targets); attempt++ {
-		idx := (start + attempt) % len(targets)
-		target, err := url.Parse(targets[idx])
-		if err != nil || (target.Scheme != "http" && target.Scheme != "https") || target.Host == "" {
-			lastErr = fmt.Errorf("invalid upstream")
+		target, err := parseUpstreamTarget(targets[(start+attempt)%len(targets)])
+		if err != nil {
+			lastErr = err
 			continue
 		}
 		if err := e.serveTarget(w, r, target, cfg); err == nil {
-			return
+			return true, nil
 		} else {
 			lastErr = err
 		}
 	}
-	log.Printf("all upstreams failed host=%s err=%v", host, lastErr)
-	http.Error(w, "upstream unavailable", http.StatusBadGateway)
+	return false, lastErr
+}
+
+// parseUpstreamTarget validates an upstream URL for proxying.
+func parseUpstreamTarget(raw string) (*url.URL, error) {
+	target, err := url.Parse(raw)
+	if err != nil || (target.Scheme != "http" && target.Scheme != "https") || target.Host == "" {
+		return nil, fmt.Errorf("invalid upstream")
+	}
+	return target, nil
 }
 
 func (e *edge) serveTarget(w http.ResponseWriter, r *http.Request, target *url.URL, cfg DynamicConfig) error {
@@ -475,34 +513,44 @@ func (e *edge) serveTarget(w http.ResponseWriter, r *http.Request, target *url.U
 }
 
 func applyVercelCDNPolicy(resp *http.Response, req *http.Request) {
-	if resp == nil || req == nil {
+	if !cacheableForCDN(resp, req) {
 		return
 	}
-	if req.Method != http.MethodGet && req.Method != http.MethodHead {
-		return
-	}
-	if resp.StatusCode != http.StatusOK || len(resp.Header.Values("Set-Cookie")) > 0 {
-		return
-	}
-	if strings.TrimSpace(resp.Header.Get("Vercel-CDN-Cache-Control")) != "" {
-		return
-	}
-
-	policy := strings.TrimSpace(resp.Header.Get("VeloFlux-CDN-Cache-Control"))
-	if policy == "" {
-		policy = strings.TrimSpace(resp.Header.Get("Cloudflare-CDN-Cache-Control"))
-	}
-	if policy == "" {
-		policy = strings.TrimSpace(resp.Header.Get("CDN-Cache-Control"))
-	}
+	policy := cdnPolicyFromHeaders(resp)
 	if !cachePolicyPublic(policy) {
 		return
 	}
-
 	resp.Header.Set("Vercel-CDN-Cache-Control", policy)
 	if host := normalizeHost(req.Host); host != "" {
 		resp.Header.Set("Vercel-Cache-Tag", "sendbot-viewer-"+sanitizeCacheTag(host))
 	}
+}
+
+// cacheableForCDN reports whether a response may receive a CDN cache
+// policy: a cacheable GET/HEAD 200 without Set-Cookie and without an
+// explicit Vercel policy already set.
+func cacheableForCDN(resp *http.Response, req *http.Request) bool {
+	if resp == nil || req == nil {
+		return false
+	}
+	if req.Method != http.MethodGet && req.Method != http.MethodHead {
+		return false
+	}
+	if resp.StatusCode != http.StatusOK || len(resp.Header.Values("Set-Cookie")) > 0 {
+		return false
+	}
+	return strings.TrimSpace(resp.Header.Get("Vercel-CDN-Cache-Control")) == ""
+}
+
+// cdnPolicyFromHeaders returns the first non-empty upstream cache policy,
+// preferring the VeloFlux header, then Cloudflare, then the generic one.
+func cdnPolicyFromHeaders(resp *http.Response) string {
+	for _, header := range []string{"VeloFlux-CDN-Cache-Control", "Cloudflare-CDN-Cache-Control", "CDN-Cache-Control"} {
+		if policy := strings.TrimSpace(resp.Header.Get(header)); policy != "" {
+			return policy
+		}
+	}
+	return ""
 }
 
 func cachePolicyPublic(policy string) bool {
@@ -555,62 +603,28 @@ func lookupHostConfig(configs map[string]DynamicConfig, host string) (DynamicCon
 			}
 			continue
 		}
-		if !strings.HasPrefix(pattern, "*.") {
-			continue
-		}
-		suffix := pattern[1:] // includes leading dot
-		if !strings.HasSuffix(host, suffix) {
-			continue
-		}
-		label := strings.TrimSuffix(host, suffix)
-		if label == "" || strings.Contains(label, ".") {
-			continue
-		}
-		if len(pattern) > bestLen {
-			best, bestLen, found = cfg, len(pattern), true
+		if n, ok := wildcardMatchLen(pattern, host); ok && n > bestLen {
+			best, bestLen, found = cfg, n, true
 		}
 	}
 	return best, found
 }
 
-type captureWriter struct {
-	header http.Header
-	body   bytes.Buffer
-	status int
-	err    error
-}
-
-func (w *captureWriter) Header() http.Header { return w.header }
-func (w *captureWriter) WriteHeader(code int) {
-	if w.status == 0 {
-		w.status = code
+// wildcardMatchLen returns the pattern length when pattern is a "*.suffix"
+// wildcard matching host on exactly one label, or 0/false otherwise.
+func wildcardMatchLen(pattern, host string) (int, bool) {
+	if !strings.HasPrefix(pattern, "*.") {
+		return 0, false
 	}
-}
-func (w *captureWriter) Write(p []byte) (int, error) {
-	if w.status == 0 {
-		w.status = http.StatusOK
+	suffix := pattern[1:] // includes leading dot
+	if !strings.HasSuffix(host, suffix) {
+		return 0, false
 	}
-	return w.body.Write(p)
-}
-
-func copyHeader(dst, src http.Header) {
-	for k, vv := range src {
-		if hopByHopHeader(k) {
-			continue
-		}
-		for _, v := range vv {
-			dst.Add(k, v)
-		}
+	label := strings.TrimSuffix(host, suffix)
+	if label == "" || strings.Contains(label, ".") {
+		return 0, false
 	}
-}
-
-func hopByHopHeader(k string) bool {
-	switch strings.ToLower(k) {
-	case "connection", "proxy-connection", "keep-alive", "proxy-authenticate", "proxy-authorization", "te", "trailer", "transfer-encoding", "upgrade":
-		return true
-	default:
-		return false
-	}
+	return len(pattern), true
 }
 
 func selectTargets(cfg DynamicConfig, host, path string) ([]string, string) {
