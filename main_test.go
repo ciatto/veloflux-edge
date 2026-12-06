@@ -4,16 +4,16 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"strings"
 	"testing"
-	"net/url"
 )
 
 func TestLookupHostConfigExactWinsOverWildcard(t *testing.T) {
 	exact := DynamicConfig{DefaultUpstream: strptr("https://exact.example")}
 	wild := DynamicConfig{DefaultUpstream: strptr("https://wild.example")}
 	configs := map[string]DynamicConfig{
-		"*.sendbot.chat": wild,
+		"*.sendbot.chat":   wild,
 		"bot.sendbot.chat": exact,
 	}
 
@@ -52,9 +52,9 @@ func TestManagedHeadersReachUpstream(t *testing.T) {
 	custom := "custom_domain"
 	ua := "Mozilla/5.0 (compatible; SendbotShield/1.0)"
 	cfg := DynamicConfig{
-		Routes: []RouteRule{{Path: "/*", Upstreams: []string{upstream.URL}, Strategy: "failover"}},
+		Routes:             []RouteRule{{Path: "/*", Upstreams: []string{upstream.URL}, Strategy: "failover"}},
 		CustomDomainHeader: &custom,
-		UpstreamUserAgent: &ua,
+		UpstreamUserAgent:  &ua,
 	}
 
 	e := newEdge(Config{NodeName: "vercel-edge-primary"})
@@ -107,15 +107,14 @@ func parseURL(raw string) (*url.URL, error) {
 	return url.Parse(raw)
 }
 
-
 func TestApplyVercelCDNPolicyPreservesBrowserNoStore(t *testing.T) {
 	req := httptest.NewRequest(http.MethodGet, "https://demo.sendbot.chat/?utm_source=test", nil)
 	req.Host = "demo.sendbot.chat"
 	resp := &http.Response{
 		StatusCode: http.StatusOK,
 		Header: http.Header{
-			"Cache-Control":                  []string{"no-store"},
-			http.CanonicalHeaderKey("Cloudflare-CDN-Cache-Control"):  []string{"public, max-age=10, stale-while-revalidate=300, stale-if-error=86400"},
+			"Cache-Control": []string{"no-store"},
+			http.CanonicalHeaderKey("Cloudflare-CDN-Cache-Control"): []string{"public, max-age=10, stale-while-revalidate=300, stale-if-error=86400"},
 		},
 	}
 
